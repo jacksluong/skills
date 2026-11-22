@@ -1,15 +1,19 @@
 import asyncio
+import hashlib
 import http.client
 import json
 import math
+import os
 import re
 import subprocess
 import sys
 import time
+import unicodedata
 from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime
 from email.utils import parsedate_to_datetime
+from pathlib import Path
 
 
 REQUEST_TIMEOUT = 15
@@ -29,6 +33,10 @@ class UsageUnavailable(UsageError):
         self.retry_after = retry_after
 
 
+class TokenRejected(UsageError):
+    pass
+
+
 @dataclass(frozen=True)
 class Window:
     percent: float
@@ -40,13 +48,14 @@ class Usage:
     five_hour: Window | None
     weekly: Window | None
 
-    def holds(self, now, waiting_for_weekly=False):
+    def holds(self, now, waiting_for_weekly=False, margin=0):
         holds = {}
-        if self.five_hour and self.five_hour.percent >= FIVE_HOUR_THRESHOLD:
+        if self.five_hour and self.five_hour.percent >= FIVE_HOUR_THRESHOLD - margin:
             holds["5-hour"] = self.five_hour.reset
         if (
             self.weekly
-            and self.weekly.percent >= WEEKLY_THRESHOLD
+            and self.weekly.percent >= WEEKLY_THRESHOLD - margin
+            and self.weekly.reset is not None
             and (
                 0 < self.weekly.reset - now < WEEKLY_WAIT_SECONDS
                 or (waiting_for_weekly and self.weekly.reset <= now)
@@ -78,7 +87,7 @@ def parse_window(percent, reset):
         if date.tzinfo is None:
             raise ValueError("reset has no time zone")
         reset = date.timestamp()
-    if reset is None and percent == 0:
+    if reset is None:
         return Window(percent, None)
     if type(reset) not in (int, float) or not 0 < reset < 253402300799:
         raise ValueError("invalid reset")
@@ -97,17 +106,91 @@ def retry_seconds(value):
     return 0
 
 
+def https_json(host, path, headers, name, rejected):
+    try:
+        with closing(http.client.HTTPSConnection(host, timeout=REQUEST_TIMEOUT)) as connection:
+            connection.request("GET", path, headers=headers)
+            response = connection.getresponse()
+            if response.status in (408, 429) or response.status >= 500:
+                raise UsageUnavailable(f"{name} usage returned HTTP {response.status}.",
+                                       retry_seconds(response.getheader("Retry-After")))
+            if response.status in (401, 403):
+                raise rejected(f"{name} usage returned HTTP {response.status}.")
+            if response.status != 200:
+                raise UsageError(f"{name} usage returned HTTP {response.status}.")
+            data = json.loads(response.read(1024 * 1024))
+    except (OSError, http.client.HTTPException) as error:
+        raise UsageUnavailable(f"{name} usage request failed.") from error
+    except (ValueError, UnicodeError) as error:
+        raise UsageError(f"{name} returned an invalid usage response.") from error
+    if not isinstance(data, dict):
+        raise UsageError(f"{name} returned an invalid usage response.")
+    return data
+
+
+def claude_token():
+    config = os.environ.get("CLAUDE_CONFIG_DIR")
+    raw = None
+    if sys.platform == "darwin":
+        service = "Claude Code-credentials"
+        if config:
+            service += "-" + hashlib.sha256(unicodedata.normalize("NFC", config).encode()).hexdigest()[:8]
+        try:
+            raw = subprocess.check_output(
+                ["/usr/bin/security", "find-generic-password", "-s", service, "-w"],
+                text=True, stderr=subprocess.DEVNULL, timeout=10,
+            )
+        except (OSError, subprocess.SubprocessError):
+            pass
+    if raw is None:
+        try:
+            raw = (Path(config or Path.home() / ".claude") / ".credentials.json").read_text()
+        except OSError as error:
+            raise TokenRejected("Claude Code has no saved sign-in.") from error
+    try:
+        oauth = json.loads(raw)["claudeAiOauth"]
+        token = oauth["accessToken"]
+        expires = oauth.get("expiresAt")
+    except (ValueError, KeyError, TypeError) as error:
+        raise TokenRejected("Claude Code is not signed in with a Claude subscription.") from error
+    if not isinstance(token, str) or not token:
+        raise TokenRejected("Claude Code is not signed in with a Claude subscription.")
+    if type(expires) in (int, float) and expires / 1000 <= time.time():
+        raise TokenRejected("Claude Code's sign-in has expired.")
+    return token
+
+
 class ClaudeUsage:
-    def __init__(self, managed=False):
-        self.managed = managed
+    def __init__(self):
         self.organization = None
 
     async def read(self):
         return await asyncio.to_thread(self._read)
 
     def _read(self):
+        try:
+            data = https_json("api.anthropic.com", "/api/oauth/usage", {
+                "Authorization": f"Bearer {claude_token()}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json",
+                "User-Agent": "watch-usage",
+            }, "Claude", TokenRejected)
+        except TokenRejected as error:
+            cookie = self._usagebar_cookie()
+            if cookie is None:
+                raise TokenRejected(f"{error} Run Claude Code to refresh its sign-in.") from error
+            try:
+                data = self._usagebar_usage(cookie)
+            except UsageUnavailable:
+                raise
+            except UsageError as fallback:
+                raise UsageError(f"{error} {fallback}") from fallback
+        return claude_snapshot(data)
+
+    @staticmethod
+    def _usagebar_cookie():
         if sys.platform != "darwin":
-            raise UsageError("Claude usage requires ClaudeUsageBar on macOS.")
+            return None
         try:
             cookie = subprocess.check_output(
                 ["/usr/bin/defaults", "read", "com.claude.usagebar", "claude_session_cookie"],
@@ -115,34 +198,27 @@ class ClaudeUsage:
                 stderr=subprocess.DEVNULL,
                 timeout=5,
             ).strip()
-        except (OSError, subprocess.SubprocessError) as error:
-            raise UsageError("Set the session cookie in ClaudeUsageBar first.") from error
+        except (OSError, subprocess.SubprocessError):
+            return None
         if not cookie or "\n" in cookie or "\r" in cookie:
-            raise UsageError("Update the session cookie in ClaudeUsageBar.")
+            return None
+        return cookie
 
+    def _usagebar_usage(self, cookie):
         cookies = dict(part.strip().split("=", 1) for part in cookie.split(";") if "=" in part)
         org = cookies.get("lastActiveOrg")
         if org is None:
-            bootstrap = self._get("/api/bootstrap", cookie)
+            bootstrap = self._usagebar_get("/api/bootstrap", cookie)
             account = bootstrap.get("account")
             if isinstance(account, dict):
                 org = account.get("lastActiveOrgId")
         if not isinstance(org, str) or not ORG_ID.fullmatch(org):
             raise UsageError("ClaudeUsageBar’s active workspace could not be determined.")
-        if self.managed and self.organization is None:
+        if self.organization is None:
             self.organization = self._cli_organization()
-        if self.organization is not None and self.organization != org.lower():
+        if self.organization != org.lower():
             raise UsageError("Claude Code and ClaudeUsageBar must use the same Claude workspace.")
-
-        data = self._get(f"/api/organizations/{org}/usage", cookie)
-        try:
-            def window(key):
-                entry = data[key]
-                return None if entry is None else parse_window(entry["utilization"], entry["resets_at"])
-
-            return Usage(window("five_hour"), window("seven_day"))
-        except (KeyError, TypeError, ValueError, OverflowError) as error:
-            raise UsageError("Claude returned an unrecognized usage snapshot.") from error
+        return self._usagebar_get(f"/api/organizations/{org}/usage", cookie)
 
     @staticmethod
     def _cli_organization():
@@ -157,32 +233,28 @@ class ClaudeUsage:
         raise UsageError("Sign Claude Code in with the Claude subscription used by ClaudeUsageBar.")
 
     @staticmethod
-    def _get(path, cookie):
-        headers = {
+    def _usagebar_get(path, cookie):
+        return https_json("claude.ai", path, {
             "Cookie": cookie,
             "Accept": "application/json",
             "Origin": "https://claude.ai",
             "Referer": "https://claude.ai",
             "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
                           "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        }
-        try:
-            with closing(http.client.HTTPSConnection("claude.ai", timeout=REQUEST_TIMEOUT)) as connection:
-                connection.request("GET", path, headers=headers)
-                response = connection.getresponse()
-                if response.status in (408, 429) or response.status >= 500:
-                    raise UsageUnavailable(f"Claude usage returned HTTP {response.status}.",
-                                           retry_seconds(response.getheader("Retry-After")))
-                if response.status != 200:
-                    raise UsageError(f"Claude usage returned HTTP {response.status}. Check ClaudeUsageBar’s session.")
-                data = json.loads(response.read(1024 * 1024))
-        except (OSError, http.client.HTTPException) as error:
-            raise UsageUnavailable("Claude usage request failed.") from error
-        except (ValueError, UnicodeError) as error:
-            raise UsageError("Claude returned an invalid usage response.") from error
-        if not isinstance(data, dict):
-            raise UsageError("Claude returned an invalid usage response.")
-        return data
+        }, "ClaudeUsageBar", UsageError)
+
+
+def claude_snapshot(data):
+    try:
+        def window(key):
+            entry = data[key]
+            if entry is None or entry.get("utilization") is None:
+                return None
+            return parse_window(entry["utilization"], entry.get("resets_at"))
+
+        return Usage(window("five_hour"), window("seven_day"))
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as error:
+        raise UsageError("Claude returned an unrecognized usage snapshot.") from error
 
 
 class CodexUsage:

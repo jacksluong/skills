@@ -1,3 +1,3 @@
 interface:
   display_name: "Watch Usage"
-  short_description: "Pause and resume agent work around usage limits"
+  short_description: "Check usage and pause Claude Code work around usage limits"

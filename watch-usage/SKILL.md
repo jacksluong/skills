@@ -1,37 +1,55 @@
 ---
 name: watch-usage
-description: Check Claude Code or Codex subscription usage, or run a long local agent task that pauses near the usage limit and continues automatically after each reset. Use when asked to monitor the five-hour window or to guard unattended work and its subagents across resets.
+description: Check Claude Code or Codex subscription usage, or guard a long task from inside the current Claude Code session so it pauses itself and its subagents near the usage limit and continues after each reset. Use when asked to monitor the five-hour window or to keep unattended work and its subagents going across resets. Invoke it before any other skill or tool in the same request.
 ---
 
 # Watch Usage
 
-Use [guard.py](./scripts/guard.py) to check account usage or run a task under a local supervisor. Run the script with Python 3.10 or newer. Use the absolute path to this skill's `scripts/guard.py` if the job runs from another directory.
+Use [guard.py](./scripts/guard.py) to check account usage and to guard a task from inside the current session. Run the script with Python 3.10 or newer, using the absolute path to this skill's `scripts/guard.py`. The user runs nothing. Start, restart, and stop every guard command and scheduled job yourself.
 
 ## Check usage
+
+Before any other skill or tool call in the turn, run `status` for each provider the user wants to guard. If it fails, stop and report the error. Do not start the task.
 
 ```bash
 python3 /path/to/watch-usage/scripts/guard.py status claude
 python3 /path/to/watch-usage/scripts/guard.py status codex
 ```
 
-- Claude uses the session saved by ClaudeUsageBar on macOS. Configure Claude Code and ClaudeUsageBar for the same account and workspace before running a task. If the usage read fails with an authentication error, update the session in ClaudeUsageBar. Keep the cookie out of prompts, logs, and command arguments. [ClaudeUsageBar](https://github.com/Artzainnn/ClaudeUsageBar)
+- Claude uses Claude Code's own sign-in from the macOS Keychain or `~/.claude/.credentials.json`. Sign Claude Code in with a Claude subscription. If that sign-in is missing or expired, the script uses the session saved by [ClaudeUsageBar](https://github.com/Artzainnn/ClaudeUsageBar) on macOS, which must use the same workspace. Keep tokens and cookies out of prompts, logs, and command arguments.
 - Codex reads the `codex` bucket from its local app server. Use a CLI signed in with ChatGPT.
 
 ## Guard a task
 
-Start the supervisor in a persistent POSIX terminal from the task's intended checkout. Use the provider the user asked to guard. Keep the supervisor running independently of the agent session and keep the machine awake. If the current harness cannot keep that process alive through a reset, give the user the launch command for their local terminal before doing the long task.
+The guard runs in Claude Code and uses its background Bash commands, TaskStop, SendMessage, and CronCreate. In Codex, only check usage.
 
-```bash
-python3 /path/to/watch-usage/scripts/guard.py run claude 'Finish the task in .progress.md'
-python3 /path/to/watch-usage/scripts/guard.py run codex 'Finish the task in .progress.md'
-```
+1. After `status` succeeds, start the watcher with the Bash tool in the background, with the longest timeout the tool allows:
 
-To move existing work under the guard, checkpoint the task and its subagents, stop the original CLI session, then start the supervisor in the same checkout with `run <provider> --resume <session-id> 'Continue the task'`. Claude Code provides the current ID as `${CLAUDE_SESSION_ID}`. In Codex CLI, look up the session in `/status`. The supervisor prints the session ID for new jobs. It controls the local processes it starts. Desktop, cloud, and independently started sessions run outside its control.
+   ```bash
+   python3 /path/to/watch-usage/scripts/guard.py watch claude
+   ```
 
-The supervisor runs the CLI noninteractively with its existing tool permissions. Claude also supports `--claude-mode` if the user picks a mode for the run. Use foreground subagents in Claude Code. Permission requests or missing user input can leave work pending. The main agent and its subagents should save progress and keep shell commands in the foreground. The guard stops the managed job, then continues the saved session. The main agent resumes or reassigns unfinished subagent work from the checkpoint. Check the current state before retrying interrupted operations.
+2. Do the task. Run every subagent in the background, and record each one's ID and task in the progress note. Tell each subagent to save progress after meaningful steps, run shell commands in the foreground, and start no subagents of its own.
+3. Each `watch` and `wait` command ends with a `watch-usage:` line and a `Next:` line that gives the exact command to run next. When one finishes, read its output and follow the `Next:` line:
+   - `PAUSE`: start the `wait` command, stop each running subagent with TaskStop, and record the paused subagents and your next step in the progress note. Then end your turn without starting other work.
+   - `WAITING`: start the `wait` command again and end your turn.
+   - `READY`: resume each paused subagent, and each one that failed on a usage limit, with SendMessage. Start `watch` again and continue the task.
+   - `REARM`: start `watch` again.
+
+   If a guard command ends without these lines, start it again.
+4. Keep one fallback job. Whenever `status` or a guard line shows a 5-hour reset that has no fallback yet, delete the old fallback and schedule a one-shot CronCreate job two minutes after that reset, with the prompt `watch-usage fallback: check whether the guarded task stopped on a usage limit.` When it fires, run `status`. If the task stopped on a usage limit, follow `READY` if no pause applies, or start `wait` if one does. Otherwise end the turn.
+5. When the task ends, stop the guard command with TaskStop and delete the fallback job.
+
+Resume each subagent with this message: "The usage guard stopped you while usage reset. The user did not reject anything. The step you were on may have partly run, so check its state before repeating it. Then continue your task."
+
+- Stopping a subagent interrupts its current step and kills the command it is running. If the user stopped a subagent, SendMessage cannot resume it. Tell the user.
+- If the user writes during a pause, answer them and keep the work paused until `READY`, unless they say otherwise.
+- `watch` and `wait` exit on their own after 110 minutes, because some hosts stop background commands after two hours.
+- The guard keeps the Mac awake while a command runs. Keep the session open.
 
 ## Pause rules
 
-- Pause at 95% of the five-hour window. Pause for the overall weekly window at 97% if its reset is less than six hours away. If both apply, wait for the later reset. A hard quota error outside these windows ends the run and reports the error.
-- Check every 60 seconds while running by default. `--poll-seconds` accepts 30 to 300 seconds. ClaudeUsageBar polls every 300 seconds. Claude Code's usage events can also trigger a pause between polls.
-- Recheck usage after the reported reset before continuing. Retry transient usage read failures with backoff while the task is paused. The loop has no limit on the number of windows. Press Ctrl+C in the supervisor terminal to end the run.
+- Pause at 95% of the five-hour window. Pause for the overall weekly window at 97% if its reset is less than six hours away. If both apply, wait for the later reset.
+- `watch` checks every 60 seconds by default. `--poll-seconds` accepts 30 to 300 seconds.
+- `wait` rechecks usage after the reported reset before it reports `READY`. There is no limit on the number of windows.
+- A failed usage read does not pause the work unless the last good reading was within 5 points of a pause threshold. While paused, `wait` reports `READY` once the known reset time passes, even if it cannot read usage.

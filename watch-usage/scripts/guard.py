@@ -2,349 +2,211 @@
 
 import argparse
 import asyncio
-import json
+import math
 import os
-import re
-import signal
+import shlex
+import shutil
 import subprocess
 import sys
 import time
-import uuid
+from pathlib import Path
 
-from usage import ClaudeUsage, CodexUsage, Usage, UsageError, UsageUnavailable, local_time, parse_window
+from usage import ClaudeUsage, CodexUsage, UsageError, local_time
 
 
 DEFAULT_POLL_SECONDS = 60
+DEFAULT_MAX_MINUTES = 110
 RESET_GRACE_SECONDS = 10
-QUOTA_ERROR = re.compile(r"you(?:'ve| have) hit your usage limit|usage limit (?:has been )?reached", re.I)
-
-TASK_INSTRUCTIONS = """This task may be interrupted and continued in the same session when usage resets.
-Keep a durable checkpoint after meaningful steps. Follow the checkout instructions for progress notes.
-Record pending work and any side effects that must be checked before repeating an operation.
-Use session-local subagents and foreground shell commands. Give subagents the same checkpoint instructions
-and collect their results before finishing. Keep work inside this session, including delegated work.
-Report any step that requires user input or permissions you do not already have.
-"""
-
-CONTINUE_INSTRUCTIONS = """The usage guard interrupted this task. Continue from the saved checkpoint.
-Inspect the current files and pending operations before repeating anything. Recover completed subagent
-results and resume or reassign only their unfinished work. The original task follows for reference.
-"""
+NEAR_MARGIN = 5
+MAX_RETRY_SECONDS = 900
 
 
 def log(message):
     print(f"watch-usage: {message}", file=sys.stderr, flush=True)
 
 
-def session_id(value):
-    return str(uuid.UUID(value))
+def stay_awake():
+    if sys.platform == "darwin" and (caffeinate := shutil.which("caffeinate")):
+        subprocess.Popen([caffeinate, "-i", "-w", str(os.getpid())], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def claude_hold(event, now):
-    info = event.get("rate_limit_info", {})
-    kind = info.get("rateLimitType")
-    if kind not in ("five_hour", "seven_day"):
-        return None
-    try:
-        percent = 100 if info["status"] == "rejected" else 100 * float(info["utilization"])
-        window = parse_window(percent, info["resetsAt"])
-    except (KeyError, TypeError, ValueError, OverflowError):
-        return None
-    usage = Usage(window, None) if kind == "five_hour" else Usage(None, window)
-    return usage.holds(now)
+async def sleep_until(timestamp):
+    while (remaining := timestamp - time.time()) > 0:
+        await asyncio.sleep(min(remaining, DEFAULT_POLL_SECONDS))
 
 
-def owned_processes(leader, tracked):
-    rows = subprocess.check_output(
-        ["ps", "-axo", "pid=,ppid=,stat=,lstart="], text=True, timeout=5
-    ).splitlines()
-    processes = {}
-    for row in rows:
-        pid, parent, status, started = row.split(maxsplit=3)
-        if not status.startswith("Z"):
-            processes[int(pid)] = (int(parent), started)
+class Watcher:
+    def __init__(self, source, interval):
+        self.source = source
+        self.interval = interval
+        self.last = None
+        self.error = None
+        self.failures = 0
 
-    owned = {}
-    for pid, (_, started) in processes.items():
+    async def read(self):
         try:
-            if tracked.get(pid) == started or os.getsid(pid) == leader:
-                owned[pid] = started
-        except ProcessLookupError:
-            continue
+            self.last = await self.source.read()
+        except UsageError as error:
+            self.error = error
+            self.failures += 1
+            raise
+        self.failures = 0
+        return self.last
 
+    def retry_delay(self):
+        backoff = min(MAX_RETRY_SECONDS, self.interval * 2 ** min(self.failures - 1, 5))
+        return max(getattr(self.error, "retry_after", 0), backoff)
+
+    def near_holds(self, now):
+        if self.last is None:
+            return {}
+        return {name: reset for name, reset in self.last.holds(now, margin=NEAR_MARGIN).items()
+                if reset is not None and reset > now}
+
+
+async def watch(watcher, deadline):
     while True:
-        children = {pid: started for pid, (parent, started) in processes.items()
-                    if parent in owned and pid not in owned}
-        if not children:
-            return owned
-        owned.update(children)
-
-
-def send_signal(pid, sig):
-    try:
-        os.kill(pid, sig)
-    except ProcessLookupError:
-        pass
-
-
-class Job:
-    def __init__(self, args, previous_session, prompt):
-        self.args = args
-        self.session = previous_session
-        self.prompt = prompt
-        self.hold = None
-        self.quota_error = False
-        self.result_error = False
-        self.pause = asyncio.Event()
-        self.tracked = {}
-
-    async def __aenter__(self):
-        env = os.environ.copy()
-        if self.args.provider == "claude":
-            env.update(CLAUDE_CODE_DISABLE_BACKGROUND_TASKS="1", CLAUDE_CODE_DISABLE_AGENT_VIEW="1",
-                       CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS="0")
-            command = ["claude", "--print", "--verbose", "--output-format", "stream-json",
-                       "--permission-prompts", "none", "--no-chrome"]
-            command += ["--resume", self.session] if self.session else ["--session-id", str(uuid.uuid4())]
-            if self.args.claude_mode:
-                command += ["--permission-mode", self.args.claude_mode]
-        else:
-            command = ["codex", "exec"]
-            if self.session:
-                command.append("resume")
-            command.append("--json")
-        if self.args.model:
-            command += ["--model", self.args.model]
-        if self.args.provider == "codex":
-            if self.session:
-                command.append(self.session)
-            command.append("-")
-
-        self.process = await asyncio.create_subprocess_exec(
-            *command, env=env, start_new_session=True,
-            stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE, limit=16 * 1024 * 1024,
-        )
-        self.finished = asyncio.create_task(self.read_output())
         try:
-            self.process.stdin.write(self.prompt.encode())
-        finally:
-            self.process.stdin.close()
-        return self
-
-    async def __aexit__(self, *_):
-        try:
-            await self.stop()
-        finally:
-            if not self.finished.done():
-                self.finished.cancel()
-            await asyncio.gather(self.finished, return_exceptions=True)
-
-    async def stop(self):
-        leader = self.process.pid
-        try:
-            self.track()
-            if self.process.returncode is None:
-                send_signal(leader, signal.SIGINT)
-                await asyncio.wait((self.finished,), timeout=3)
-            self.track()
-            for sig, grace in ((signal.SIGTERM, 0.5), (signal.SIGKILL, 3)):
-                if not self.tracked:
-                    break
-                for pid in self.tracked:
-                    send_signal(pid, sig)
-                deadline = time.monotonic() + grace
-                while self.tracked and time.monotonic() < deadline:
-                    await asyncio.sleep(0.05)
-                    self.track()
-        except (OSError, subprocess.SubprocessError, ValueError) as error:
-            try:
-                os.killpg(leader, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            raise UsageError("Could not verify cleanup of the managed job.") from error
-        if self.tracked:
-            raise UsageError("Some managed job processes did not exit after interruption.")
-        try:
-            await asyncio.wait_for(self.process.wait(), timeout=5)
-        except asyncio.TimeoutError as error:
-            raise UsageError("The managed job did not exit after interruption.") from error
-
-    def track(self):
-        self.tracked = owned_processes(self.process.pid, self.tracked)
-
-    async def read_output(self):
-        while line := await self.process.stdout.readline():
-            try:
-                event = json.loads(line)
-            except ValueError:
-                continue
-            if self.args.provider == "claude":
-                self.observe_claude(event)
-            else:
-                self.observe_codex(event)
-        code = await self.process.wait()
-        return code if code > 0 else int(code != 0 or self.result_error)
-
-    def remember_session(self, value):
-        if not self.session:
-            self.session = session_id(value)
-            log(f"{self.args.provider} session {self.session}")
-
-    def observe_claude(self, event):
-        kind = event.get("type")
-        if kind == "system" and event.get("subtype") == "init":
-            self.remember_session(event["session_id"])
-        elif kind == "rate_limit_event":
-            self.quota_error |= event.get("rate_limit_info", {}).get("status") == "rejected"
-            if hold := claude_hold(event, time.time()):
-                self.hold = hold
-                self.pause.set()
-        elif kind == "assistant" and not event.get("parent_tool_use_id"):
-            for block in event["message"].get("content", []):
-                if block.get("type") == "text":
-                    print(block["text"], flush=True)
-        elif kind == "result":
-            self.result_error = bool(event.get("is_error"))
-            if self.result_error:
-                for error in event.get("errors") or [event.get("result")]:
-                    if isinstance(error, str):
-                        self.quota_error |= bool(QUOTA_ERROR.search(error))
-                        log(error)
-
-    def observe_codex(self, event):
-        kind = event.get("type")
-        if kind == "thread.started":
-            self.remember_session(event["thread_id"])
-        elif kind == "item.completed" and event["item"].get("type") == "agent_message":
-            print(event["item"]["text"], flush=True)
-        elif kind == "turn.failed":
-            message = event["error"]["message"]
-            self.quota_error = bool(QUOTA_ERROR.search(message))
-            self.result_error = True
-            log(message)
-
-
-async def watch(job, source, interval):
-    pause = asyncio.create_task(job.pause.wait())
-    try:
-        while not job.finished.done():
-            await asyncio.wait((job.finished, pause), timeout=interval,
-                               return_when=asyncio.FIRST_COMPLETED)
-            if job.finished.done():
-                break
-            if job.hold:
-                return job.hold
-            job.track()
-            try:
-                usage = await source.read()
-            except UsageUnavailable as error:
-                if not job.finished.done():
-                    return error
-                break
-            if not job.finished.done() and (holds := usage.holds(time.time())):
+            usage = await watcher.read()
+        except UsageError as error:
+            if holds := watcher.near_holds(time.time()):
+                log(f"{error} The last reading was near the limit.")
                 return holds
-        return None
-    finally:
-        pause.cancel()
-        await asyncio.gather(pause, return_exceptions=True)
+            delay = watcher.retry_delay()
+            log(f"{error} Next check at {local_time(time.time() + delay)}.")
+        else:
+            if holds := usage.holds(time.time()):
+                return holds
+            delay = watcher.interval
+        if time.time() + delay >= deadline:
+            await sleep_until(deadline)
+            return {}
+        await asyncio.sleep(delay)
 
 
-async def read_with_retry(source, interval, error=None):
-    failures = 0
+async def wait_until_ready(watcher, holds, deadline=math.inf):
     while True:
-        if error is not None:
-            failures += 1
-            delay = max(error.retry_after, min(900, interval * 2 ** min(failures - 1, 5)))
-            log(f"{error} Work on hold. Next check at {local_time(time.time() + delay)}.")
-            await asyncio.sleep(delay)
+        now = time.time()
+        resets = [reset for reset in holds.values() if reset is not None]
+        if watcher.failures:
+            check_at = now + watcher.retry_delay()
+        elif resets and max(resets) > now:
+            check_at = max(resets) + RESET_GRACE_SECONDS
+        else:
+            check_at = now + watcher.interval
+        if check_at > deadline:
+            await sleep_until(deadline)
+            return holds
+        log(f"Waiting for {' and '.join(holds)}. Next check at {local_time(check_at)}.")
+        await sleep_until(check_at)
         try:
-            return await source.read()
-        except UsageUnavailable as unavailable:
-            error = unavailable
-
-
-async def wait_until_ready(source, interval, condition=None):
-    error = condition if isinstance(condition, UsageUnavailable) else None
-    holds = condition if isinstance(condition, dict) else {}
-    while True:
-        if holds:
-            now = time.time()
-            reset = max(holds.values())
-            check_at = reset + RESET_GRACE_SECONDS if reset > now else now + interval
-            log(f"Waiting for {' and '.join(holds)}. Next check at {local_time(check_at)}.")
-            while (remaining := check_at - time.time()) > 0:
-                await asyncio.sleep(min(remaining, DEFAULT_POLL_SECONDS))
-        usage = await read_with_retry(source, interval, error)
-        error = None
+            usage = await watcher.read()
+        except UsageError as error:
+            if resets and len(resets) == len(holds) and max(resets) <= time.time():
+                log(f"{error} Continuing because the reset time has passed.")
+                return {}
+            log(str(error))
+            continue
         holds = usage.holds(time.time(), waiting_for_weekly="weekly" in holds)
         if not holds:
-            return usage
+            return {}
 
 
-async def run(args, source):
-    loop = asyncio.get_running_loop()
-    task = asyncio.current_task()
-    for sig in (signal.SIGTERM, signal.SIGHUP):
-        loop.add_signal_handler(sig, task.cancel)
+async def wait(watcher, deadline, reset=None):
+    try:
+        holds = (await watcher.read()).holds(time.time())
+    except UsageError as error:
+        log(str(error))
+        holds = {"usage limit": reset}
+    return await wait_until_ready(watcher, holds, deadline) if holds else {}
 
-    previous_session = args.resume
-    interval = args.poll_seconds
-    usage = await wait_until_ready(source, interval)
-    prompt = TASK_INSTRUCTIONS + "\nTask:\n" + args.task
-    log(str(usage))
-    while True:
-        async with Job(args, previous_session, prompt) as job:
-            condition = await watch(job, source, interval)
-            if condition is not None:
-                log("Pausing the managed job.")
 
-        if condition is None:
-            result = job.finished.result()
-            if not result or not job.quota_error:
-                return result
-            condition = job.hold or (await read_with_retry(source, interval)).holds(time.time())
-            if not condition:
-                log("The provider reported a quota error outside the configured windows.")
-                return result or 1
+def known_reset(holds):
+    resets = [reset for reset in holds.values() if reset is not None]
+    return max(resets) if resets and len(resets) == len(holds) else None
 
-        if not job.session:
-            raise UsageError("The job stopped before it reported a saved session ID.")
-        previous_session = job.session
-        usage = await wait_until_ready(source, interval, condition)
-        log(f"Resuming {previous_session}. {usage}.")
-        prompt = CONTINUE_INSTRUCTIONS + "\n" + TASK_INSTRUCTIONS + "\nTask:\n" + args.task
+
+def next_command(args, name, reset=None):
+    parts = ["python3", str(Path(__file__).resolve()), name, args.provider]
+    if args.poll_seconds != DEFAULT_POLL_SECONDS:
+        parts += ["--poll-seconds", str(args.poll_seconds)]
+    if args.max_minutes != DEFAULT_MAX_MINUTES:
+        parts += ["--max-minutes", str(args.max_minutes)]
+    if reset is not None:
+        parts += ["--reset", str(math.ceil(reset))]
+    return f"`{shlex.join(parts)}`"
+
+
+def report(args, holds, watcher):
+    if holds:
+        reset = known_reset(holds)
+        until = f"until {local_time(reset)}" if reset else "with an unknown reset time"
+        state = "PAUSE" if args.command == "watch" else "WAITING"
+        lines = [f"watch-usage: {state} {until} ({' and '.join(holds)})."]
+    elif args.command == "watch":
+        lines = ["watch-usage: REARM. No pause needed yet."]
+    else:
+        lines = ["watch-usage: READY."]
+    if watcher.failures:
+        lines.append(f"Usage could not be read: {watcher.error}")
+    elif watcher.last:
+        lines.append(f"Usage: {watcher.last}.")
+    if holds and args.command == "watch":
+        lines.append(f"Next: start {next_command(args, 'wait', reset)} in the background, "
+                     "stop each running subagent with TaskStop, then end your turn.")
+    elif args.command == "watch":
+        lines.append(f"Next: start {next_command(args, 'watch')} in the background again.")
+    elif holds:
+        lines.append(f"Next: start {next_command(args, 'wait', reset)} in the background again, "
+                     "then end your turn.")
+    else:
+        lines.append("Next: resume each paused subagent with SendMessage, "
+                     f"start {next_command(args, 'watch')} in the background, then continue the task.")
+    return "\n".join(lines)
+
+
+async def guard(args, source):
+    watcher = Watcher(source, args.poll_seconds)
+    deadline = time.time() + args.max_minutes * 60
+    if args.command == "watch":
+        holds = await watch(watcher, deadline)
+    else:
+        holds = await wait(watcher, deadline, args.reset)
+    return report(args, holds, watcher)
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Check or guard a local agent's subscription usage.")
+    parser = argparse.ArgumentParser(description="Check usage, or watch it from inside an agent session.")
     commands = parser.add_subparsers(dest="command", required=True)
     status = commands.add_parser("status", help="Read the account's current usage")
-    runner = commands.add_parser("run", help="Start a usage-guarded job in the current directory")
-    for command in (status, runner):
+    watcher = commands.add_parser("watch", help="Exit when work should pause, or after --max-minutes")
+    waiter = commands.add_parser("wait", help="Exit when work can continue, or after --max-minutes")
+    for command in (status, watcher, waiter):
         command.add_argument("provider", choices=("claude", "codex"))
-    runner.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS,
-                        help="Active polling interval, 30 to 300 seconds (default: 60)")
-    runner.add_argument("--resume", type=session_id, metavar="SESSION_ID",
-                        help="Continue a stopped CLI session in the same directory")
-    runner.add_argument("--model", help="Pass a model to the CLI")
-    runner.add_argument("--claude-mode", choices=("acceptEdits", "auto", "dontAsk", "manual", "plan"),
-                        help="Set Claude Code's permission mode for this run")
-    runner.add_argument("task", help="Prompt for the managed job")
+    for command in (watcher, waiter):
+        command.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS,
+                             help="Polling interval, 30 to 300 seconds (default: 60)")
+        command.add_argument("--max-minutes", type=int, default=DEFAULT_MAX_MINUTES,
+                             help="Exit after this many minutes, 1 to 1440 (default: 110)")
+    waiter.add_argument("--reset", type=int, metavar="EPOCH",
+                        help="Known reset time to use if usage cannot be read")
     args = parser.parse_args()
-    managed = args.command == "run"
-    if managed and os.name != "posix":
-        runner.error("guarded runs require a POSIX terminal")
-    if managed and not 30 <= args.poll_seconds <= 300:
-        runner.error("--poll-seconds must be between 30 and 300")
-    if managed and args.provider == "codex" and args.claude_mode:
-        runner.error("--claude-mode is only available for Claude Code")
-    source = ClaudeUsage(managed) if args.provider == "claude" else CodexUsage()
+    if args.command != "status":
+        command = watcher if args.command == "watch" else waiter
+        if not 30 <= args.poll_seconds <= 300:
+            command.error("--poll-seconds must be between 30 and 300")
+        if not 1 <= args.max_minutes <= 1440:
+            command.error("--max-minutes must be between 1 and 1440")
+    source = ClaudeUsage() if args.provider == "claude" else CodexUsage()
     try:
-        if managed:
-            return asyncio.run(run(args, source))
-        print(asyncio.run(source.read()))
+        if args.command == "status":
+            print(asyncio.run(source.read()))
+            return 0
+        stay_awake()
+        print(asyncio.run(guard(args, source)), flush=True)
         return 0
-    except (KeyboardInterrupt, asyncio.CancelledError):
+    except KeyboardInterrupt:
         log("Stopped.")
         return 130
     except (UsageError, OSError) as error:

@@ -12,7 +12,7 @@ My own skills:
 - `orchestrate`: settle a plan, have subagents implement it, review the result, and address the review in a separate worktree, then open draft PRs in shared repos.
 - `review-prs`: review open PRs in the current repo, approve the sound ones, and check with me before requesting changes.
 - `self-review`: have four independent reviewer agents, one per lens, check the agent's work before its last commit, then fix what holds up and write the findings to a report.
-- `watch-usage`: check Claude Code or Codex usage and pause and resume long-running tasks around quota resets.
+- `watch-usage`: check Claude Code or Codex usage, and have a Claude Code session pause and resume its own work and subagents around usage resets.
 
 Adapted skills from [mattpocock/skills](https://github.com/mattpocock/skills):
 
