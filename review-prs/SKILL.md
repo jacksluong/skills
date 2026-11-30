@@ -15,8 +15,8 @@ Run everything against the current repo. Get the user's login with `ME=$(gh api 
 Fetch all open PRs in one GraphQL call (`gh` fills in `{owner}` and `{repo}` from the current repo):
 
 ```bash
-gh api graphql -F owner='{owner}' -F name='{repo}' -f query='
-query($owner: String!, $name: String!) {
+gh api graphql -F owner='{owner}' -F name='{repo}' -f me="$ME" -f query='
+query($owner: String!, $name: String!, $me: String!) {
   repository(owner: $owner, name: $name) {
     pullRequests(states: OPEN, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
       nodes {
@@ -26,6 +26,9 @@ query($owner: String!, $name: String!) {
         files(first: 100) { nodes { path } }
         commits(last: 20) { nodes { commit { oid committedDate parents { totalCount } } } }
         reviews(last: 50) { nodes { id author { __typename login } state commit { oid } } }
+        myReview: reviews(author: $me, states: [APPROVED, CHANGES_REQUESTED, DISMISSED], last: 1) {
+          nodes { databaseId state commit { oid } }
+        }
         comments(last: 50) { nodes { author { login } createdAt } }
         timelineItems(itemTypes: [REVIEW_DISMISSED_EVENT], last: 50) {
           nodes { ... on ReviewDismissedEvent { previousReviewState review { id } } }
@@ -45,11 +48,12 @@ jq --arg me "$ME" '.data.repository.pullRequests.nodes | map(. as $pr
       .[$e.review.id] = $e.previousReviewState)) as $wasState
   | [.reviews.nodes[] | select(.author.__typename != "Bot")
       | .was = (if .state == "DISMISSED" then $wasState[.id] else .state end)] as $reviews
-  | ([$reviews[] | select(.was == "APPROVED" or .was == "CHANGES_REQUESTED")] | last) as $prior
+  | (.myReview.nodes[0] | if .state == "CHANGES_REQUESTED" then .was = .state else null end) as $myChangeRequest
+  | ($myChangeRequest // ([$reviews[] | select(.was == "APPROVED" or .was == "CHANGES_REQUESTED")] | last)) as $prior
   | ($commits | map(.oid) | index($prior.commit.oid)) as $priorAt
   | (if $priorAt != null and $priorAt < ($commits | length) - 1
       then $commits[$priorAt + 1:] else null end) as $newCommits
-  | (.reviewDecision == "REVIEW_REQUIRED" and any($reviews[];
+  | ($myChangeRequest == null and .reviewDecision == "REVIEW_REQUIRED" and any($reviews[];
       .state == "DISMISSED" and .was == "APPROVED" and .commit.oid == $pr.headRefOid)) as $reapprove
   | {
   number, title, url, author: .author.login, base: .baseRefName,
@@ -61,9 +65,10 @@ jq --arg me "$ME" '.data.repository.pullRequests.nodes | map(. as $pr
     elif $prior.was == "APPROVED" and all($newCommits[]; .parents.totalCount > 1) then "merge-only"
     else "follow-up" end),
   since: (if $newCommits == null then null else {oid: $prior.commit.oid, state: $prior.was} end),
+  changeRequest: $myChangeRequest.databaseId,
   skip: (if .isDraft then "draft"
     elif .author.login == $me then "own"
-    elif $reapprove then null
+    elif $myChangeRequest != null or $reapprove then null
     elif any($reviews[]; .author.login == $me and .state != "DISMISSED" and .commit.oid == $pr.headRefOid)
       or any(.comments.nodes[]; .author.login == $me and .createdAt > $commits[-1].committedDate)
       then "responded"
@@ -73,17 +78,19 @@ jq --arg me "$ME" '.data.repository.pullRequests.nodes | map(. as $pr
 })'
 ```
 
-A PR is **eligible** when `skip` is null. That excludes:
+A PR is **eligible** when `skip` is null. Drafts and the user's own PRs are skipped.
 
-- Drafts.
-- The user's own PRs.
+Always re-review a PR when the user has an outstanding change request, even if someone else approved the head or the user already reviewed or commented on it. The request stays outstanding until the user approves or the review is dismissed.
+
+Apply the following skip rules only if neither the user's outstanding change request nor `re-approve` applies.
+
 - PRs the user already responded to since the last commit: any review by the user at the current head that was not dismissed, or a PR comment by the user posted after the head commit.
 - PRs that a person already approved or blocked at the current head commit. Bot reviews do not count.
 
-`review` sets how deep Step 3 goes. It looks at the latest approval or change request by a person, counting reviews that were later dismissed as what they were before dismissal:
+`review` sets how deep Step 3 goes. Use the user's outstanding change request when present. Otherwise use the latest approval or change request by a person, counting dismissed reviews as what they were before dismissal.
 
 - `re-approve`: a person's approval at the current head was dismissed, and the PR still needs an approval. This happens when the repo dismisses approvals after the base branch moves. There is no new code to review, so it skips Step 3.
-- `full`: no such review, or its commit is no longer in the PR (for example after a rebase) or not among the last 20 commits.
+- `full`: no such review, no new commits since it, or its commit is missing from the last 20 commits.
 - `follow-up`: the PR has new commits since that review. `since` holds the reviewed commit and the review's state.
 - `merge-only`: that review was an approval, and every commit since is a merge.
 
@@ -121,6 +128,7 @@ Give each subagent:
 
 - The PR number, URL, base branch, head commit, whether auto-merge is enabled, and `trusted`.
 - For follow-up reviews: the review type and `since`.
+- `changeRequest`, the user's outstanding review ID, when set. Fetch the review with `gh api repos/{owner}/{repo}/pulls/<n>/reviews/<changeRequest>` and its inline comments with `gh api repos/{owner}/{repo}/pulls/<n>/reviews/<changeRequest>/comments --paginate`. Verify each requested change at the current head and report any that still need work.
 - The condensed conventions from Step 2.
 - The roster of all other open, non-draft PRs as one line each: number, title, author, file count. This lets it spot duplicate work across PRs, even when they share no files.
 - Its entries from the overlap map: which PRs share which files.
