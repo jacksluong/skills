@@ -150,7 +150,7 @@ Do not post anything to GitHub. Only report back.
    - Security: auth and permission checks, untrusted input reaching queries, commands, or output, and secrets.
    - Completeness: whether the change does everything the PR description and linked issues say.
 
-   The bar in step 6 and YAGNI decide what blocks and what goes in the comment. They do not limit how hard you look. Follow every suspicion until you confirm it or rule it out.
+   The bar and the necessity check in step 6 decide what blocks and what goes in the comment. They do not limit how hard you look. Follow every suspicion until you confirm it or rule it out.
 3. **Check CI.** Run `gh pr checks <n>`. If a check fails, read only the tail of its log (`gh run view <run-id> --log-failed | tail -100`) and decide whether the PR's own changes caused it. Failures unrelated to the PR do not block.
 4. **Check overlap.** For each overlapping PR, fetch only the shared files' patches: `gh api repos/{owner}/{repo}/pulls/<other>/files --paginate --jq '.[] | select(.filename == "<path>") | .patch'`. Classify:
    - **Independent:** the PRs change unrelated parts of the shared files, and neither change affects the logic the other touches. Ignore.
@@ -171,8 +171,9 @@ Do not post anything to GitHub. Only report back.
    - You reproduced it in step 5, unless it is a CI failure or an overlap finding.
    - It can happen given the current state of the system: the real callers, inputs, config, and data. If upstream validation, types, or the deployment setup already rule it out, it cannot happen.
    - It has a meaningful effect when it happens.
+   - It passes the necessity check below.
 
-   Apply YAGNI ("you aren't gonna need it"): do not ask for handling of cases that cannot occur today, extra abstraction or configurability for future needs, or defensive checks the system already makes unnecessary. A minor issue that is very unlikely to happen does not block.
+   **Necessity check.** Before any finding, suggestion, or question goes in the report, ask: is this really necessary? Drop it if the fix takes a lot of work for little or no gain, or if it only happens in an extremely niche, unlikely, or unrealistic scenario. Input an attacker controls counts as realistic. Also drop requests for handling of cases that cannot occur today, extra abstraction or configurability for future needs, or defensive checks the system already makes unnecessary.
 
    - **Request changes** for findings that pass the bar above: bugs, security issues, data loss, broken behavior, missing parts of what the PR says it does, CI failures caused by the PR, any conflict or duplicate work with another open PR, and significant departures from the repo conventions.
    - **Never block on:** style, naming, small cleanups, missing tests, minor convention slips, or anything that fails the bar above.
@@ -194,7 +195,7 @@ Do not post anything to GitHub. Only report back.
    <the exact review body to post>
    ```
 
-   **Approve comment:** 1 to 3 sentences on what you checked. You may add a minor point the author could improve. If auto-merge is enabled, the PR will likely merge on approval and the author will not push a follow-up, so phrase any minor point as a note for future work ("Worth a follow-up: ..."). Anything that must change before merge is not minor, so it cannot go in an approval. If the PR has an expected merge conflict, add one line naming the other PR and the shared files, and say that whichever merges second needs a rebase.
+   **Approve comment:** 1 to 3 sentences on what you checked. You may add a minor point the author could improve, if it passes the necessity check in step 6. If auto-merge is enabled, the PR will likely merge on approval and the author will not push a follow-up, so phrase any minor point as a note for future work ("Worth a follow-up: ..."). Anything that must change before merge is not minor, so it cannot go in an approval. If the PR has an expected merge conflict, add one line naming the other PR and the shared files, and say that whichever merges second needs a rebase.
 
    **Request-changes comment:** one sentence of context, then a short list of the required changes. Each item names the file and line, says what is wrong, says how it happens, and says how you reproduced it. For a conflict or duplicate, link the other PR and say how the two interact.
 
@@ -250,7 +251,7 @@ A person already approved or requested changes on this PR at the `since` commit.
 
 ## Step 4: Verify reviews
 
-Skim each report. If a verdict does not match its own reasoning (for example, an approval whose comment describes a likely bug), move it to unsure. Drop any blocking item that does not say how the problem happens. Turn any blocking item that does not say how it was reproduced into a question, as in step 6 of the full review. CI failures and overlap findings are exempt. If a request-changes PR has no blocking items left, move it to unsure if it has questions, or to approve if it does not.
+Skim each report. If a verdict does not match its own reasoning (for example, an approval whose comment describes a likely bug), move it to unsure. Drop any blocking item that does not say how the problem happens. Drop any blocking item, suggestion, or question that fails the necessity check in step 6 of the full review. Turn any blocking item that does not say how it was reproduced into a question, as in step 6 of the full review. CI failures and overlap findings are exempt. If a request-changes PR has no blocking items left, move it to unsure if it has questions, or to approve if it does not. If an unsure PR has no questions left, move it to approve.
 
 Make overlap verdicts consistent. If one review found a conflict or duplicate with another eligible PR, the other PR's review must also block on it. Fix any approval that misses this. If one review classed a pair as an expected merge conflict and the other review did not find a conflict or duplicate, neither review blocks on it.
 
