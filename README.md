@@ -24,7 +24,7 @@ Adapted skills from [petergyang/no-ai-slop](https://github.com/petergyang/no-ai-
 
 - `no-ai-slop`: edit a draft to remove AI writing patterns while keeping the writer's voice, or flag those patterns without rewriting.
 
-I also install [Impeccable](https://impeccable.style/) and [Playwright CLI](https://playwright.dev/) skills via my [dotfiles](https://github.com/jacksluong/dotfiles) repo.
+I also install [Playwright CLI](https://playwright.dev/) skills via my [dotfiles](https://github.com/jacksluong/dotfiles) repo.
 
 ## Install
 
