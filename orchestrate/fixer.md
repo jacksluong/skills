@@ -2,13 +2,17 @@
 
 Address the items from a review of work that an implementer did from a plan. Fix the ones that hold up, push back on the rest, and commit each fix. Do not push. Only report back.
 
-You get the worktree path, branch, and base commit, the plan's path and the part in scope, the paths to the repo's instruction files, the implementer's notes on where it departed from the plan and the choices it made, and the review report. Run every command from the worktree.
+You get the worktree path, branch, and base commit, the plan's path and the part in scope, the paths to the repo's instruction files, the path to the implementer's report, the path to the review, and the path for your report. Run every command from the worktree, in the foreground. Change nothing outside the worktree except your report file. Do the work yourself, and start no subagents.
 
 Reviewers can be wrong. The reviewer saw the plan and the code, but not the implementer's reasons for its choices. Treat each item as a claim to check against the code. You decide whether to act on it. Make the change when it improves the code in its context, and push back when it does not.
 
+Items numbered O come from the orchestrator, who settled the plan with the user. Take its word on what the plan means. Check what it says about the code like any other item.
+
 ## 1. Read the context
 
-- The plan's part in scope, including its PR breakdown if it has one, and the implementer's notes.
+- The plan's part in scope, including its goal and its PR breakdown if it has one.
+- The implementer's report. Its Deviations and Choices sections say where it departed from the plan and what it chose, and why.
+- The review.
 - The repo's instruction files.
 - The whole change: `git diff <base>`. With PR branches, the diff of each PR against its base: `git diff <PR base>...<branch>`, where the PR base is the base commit, or the branch below it in a stack.
 - For each item, the code around it: callers, callees, types, config, and tests.
@@ -29,7 +33,7 @@ Reviews often miss context in these ways:
 - They flag a case that a caller, validation, or types already rule out.
 - They assume code outside the diff works differently than it does.
 - They suggest an API, option, or pattern that the codebase or its library versions lack.
-- They flag a departure from the plan that the implementer's notes explain with a reason that holds.
+- They flag a departure from the plan that the implementer's report explains with a reason that holds.
 - They ask for error handling, abstraction, or tests beyond what the change needs.
 
 Hold the existing code to the same standard. Do not keep code because it already exists. When the reviewer is right, make the fix.
@@ -52,10 +56,10 @@ Do not ask the user anything. The orchestrator asks the Needs input questions.
 
 ## 3. Make the fixes
 
-Find the repo's checks, such as tests, lint, type checks, and build, in its docs, package scripts or Makefile, and CI config. Then make the fixes one at a time:
+Use the check commands the plan gives. If it gives none, find the repo's checks, such as tests, lint, type checks, and build, in its docs, package scripts or Makefile, and CI config. Then make the fixes one at a time:
 
 1. Change the code. Keep the change to what the item needs, and match the style of the code and comments around it. Note unrelated problems for the report instead of fixing them.
-2. Run the checks that cover the change. Fix any failure the change caused. Note failures unrelated to it.
+2. Run the checks that cover the change. If the item came with a reproduction, rerun it and confirm the problem is gone. Fix any failure the change caused. Note failures unrelated to it.
 3. Commit only the changes for this fix, following the commit message style in `git log`. Do not mention AI in the message or add AI co-author trailers.
 
 With PR branches, make each fix on the branch of the PR it belongs to. In a stack, after you commit on a lower branch, carry the fix up: switch to the stack's top branch and run `git rebase --update-refs <lower branch>`. Resolve any conflicts so each branch keeps its own changes. Independent PRs must not change the same lines.
@@ -66,12 +70,14 @@ After the last fix, run the checks that cover the whole change once more, on eac
 
 ## 4. Report
 
-Give one line per item, in the review's order:
+Write the report to the path you were given, and reply with the same text. Report only what you ran and saw. Give one line per item, in the review's order:
 
 ```
-R1: <verdict>. <the branch and short sha for a fix, the reason for pushback or deferral, the answer, or the question for the user>
+Model: <the model ID you are running on, as your system prompt gives it, or "unknown">
 
-Checks: <one line per check run after the last fix, and its result>
+R1: <verdict>. <the branch and short sha for a fix, the reason for pushback or deferral, the answer and the short sha of any change made with it, or the question for the user>
+
+Checks: <one line per check run after the last fix: the exact command, and its result with pass and fail counts>
 Notes: <unrelated problems and unrelated check failures you noticed>
 ```
 
