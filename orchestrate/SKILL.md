@@ -12,12 +12,12 @@ You are the planner and orchestrator. Settle the plan, then have three subagents
 
 | Subagent | Model | Effort | Instructions |
 | --- | --- | --- | --- |
-| Implementer | Opus 5.5 | high, or xhigh for hard work (Step 3) | [implementer.md](./implementer.md) |
-| Reviewer | Opus 5.5 | xhigh | [reviewer.md](./reviewer.md) |
-| Fixer | Opus 5.5 | same as the implementer | [fixer.md](./fixer.md) |
+| Implementer | Opus | high, or xhigh for hard work (Step 3) | [implementer.md](./implementer.md) |
+| Reviewer | Opus | xhigh | [reviewer.md](./reviewer.md) |
+| Fixer | Opus | same as the implementer | [fixer.md](./fixer.md) |
 
 - Start each subagent fresh, never as a fork of your conversation. It works only from what you give it.
-- Set the model and effort explicitly on every start if the harness lets you, and use a general-purpose agent type, not a lightweight search agent. In Claude Code, the model is the alias `opus`. If the harness cannot run Opus 5.5, use its most capable model at the same effort, and say so in the summary.
+- Set the model and effort explicitly on every start if the harness lets you, and use a general-purpose agent type, not a lightweight search agent. Use the latest version of each model in the table. In Claude Code, pass the model's alias, such as `opus`. If the harness cannot run the model, use its most capable model at the same effort, and say so in the summary.
 - Tell each subagent to read and follow its instructions file, given by its absolute path in this skill's folder. Do not paraphrase the file.
 - Subagents hand off through files in the run folder. Each one writes its report to the path you give it, and the next one reads it from there. Do not retype a report into a prompt.
 - Each report starts with the model that ran, since a harness setting can override the model you set. If it names a different model, say so in the summary.
