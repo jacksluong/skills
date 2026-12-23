@@ -14,7 +14,9 @@ from pathlib import Path
 from usage import ClaudeUsage, CodexUsage, UsageError, local_time
 
 
-DEFAULT_POLL_SECONDS = 60
+POLL_SECONDS = ((70, 600), (85, 300))
+MIN_POLL_SECONDS = 120
+SLEEP_SECONDS = 60
 DEFAULT_MAX_MINUTES = 110
 RESET_GRACE_SECONDS = 10
 NEAR_MARGIN = 5
@@ -33,16 +35,25 @@ def stay_awake():
 
 async def sleep_until(timestamp):
     while (remaining := timestamp - time.time()) > 0:
-        await asyncio.sleep(min(remaining, DEFAULT_POLL_SECONDS))
+        await asyncio.sleep(min(remaining, SLEEP_SECONDS))
 
 
 class Watcher:
-    def __init__(self, source, interval):
+    def __init__(self, source, fixed_interval=None):
         self.source = source
-        self.interval = interval
+        self.fixed_interval = fixed_interval
         self.last = None
         self.error = None
         self.failures = 0
+
+    @property
+    def interval(self):
+        if self.fixed_interval is not None:
+            return self.fixed_interval
+        if self.last is None:
+            return MIN_POLL_SECONDS
+        percent = self.last.highest_percent(time.time())
+        return next((seconds for limit, seconds in POLL_SECONDS if percent < limit), MIN_POLL_SECONDS)
 
     async def read(self):
         try:
@@ -129,7 +140,7 @@ def known_reset(holds):
 
 def next_command(args, name, reset=None):
     parts = ["python3", str(Path(__file__).resolve()), name, args.provider]
-    if args.poll_seconds != DEFAULT_POLL_SECONDS:
+    if args.poll_seconds is not None:
         parts += ["--poll-seconds", str(args.poll_seconds)]
     if args.max_minutes != DEFAULT_MAX_MINUTES:
         parts += ["--max-minutes", str(args.max_minutes)]
@@ -185,8 +196,8 @@ def main():
     for command in (status, watcher, waiter):
         command.add_argument("provider", choices=("claude", "codex"))
     for command in (watcher, waiter):
-        command.add_argument("--poll-seconds", type=int, default=DEFAULT_POLL_SECONDS,
-                             help="Polling interval, 30 to 300 seconds (default: 60)")
+        command.add_argument("--poll-seconds", type=int,
+                             help="Fixed polling interval, 30 to 300 seconds (default: based on usage)")
         command.add_argument("--max-minutes", type=int, default=DEFAULT_MAX_MINUTES,
                              help="Exit after this many minutes, 1 to 1440 (default: 110)")
     waiter.add_argument("--reset", type=int, metavar="EPOCH",
@@ -194,7 +205,7 @@ def main():
     args = parser.parse_args()
     if args.command != "status":
         command = watcher if args.command == "watch" else waiter
-        if not 30 <= args.poll_seconds <= 300:
+        if args.poll_seconds is not None and not 30 <= args.poll_seconds <= 300:
             command.error("--poll-seconds must be between 30 and 300")
         if not 1 <= args.max_minutes <= 1440:
             command.error("--max-minutes must be between 1 and 1440")

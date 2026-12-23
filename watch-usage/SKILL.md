@@ -50,6 +50,6 @@ Resume each subagent with this message: "The usage guard stopped you while usage
 ## Pause rules
 
 - Pause at 95% of the five-hour window. Pause for the overall weekly window at 97% if its reset is less than six hours away. If both apply, wait for the later reset.
-- `watch` checks every 60 seconds by default. `--poll-seconds` accepts 30 to 300 seconds.
+- `watch` checks every 10 minutes below 70% usage, every 5 minutes below 85%, and every 2 minutes from 85%. The weekly window counts only if its reset is less than six hours away. `--poll-seconds` sets a fixed interval of 30 to 300 seconds.
 - `wait` rechecks usage after the reported reset before it reports `READY`. There is no limit on the number of windows.
 - A failed usage read does not pause the work unless the last good reading was within 5 points of a pause threshold. While paused, `wait` reports `READY` once the known reset time passes, even if it cannot read usage.

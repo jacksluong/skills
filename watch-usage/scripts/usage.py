@@ -64,6 +64,12 @@ class Usage:
             holds["weekly"] = self.weekly.reset
         return holds
 
+    def highest_percent(self, now):
+        percents = [self.five_hour.percent] if self.five_hour else []
+        if self.weekly and self.weekly.reset is not None and self.weekly.reset - now < WEEKLY_WAIT_SECONDS:
+            percents.append(self.weekly.percent)
+        return max(percents, default=0)
+
     def __str__(self):
         parts = []
         for name, window in (("5-hour", self.five_hour), ("weekly", self.weekly)):

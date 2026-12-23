@@ -46,7 +46,7 @@ class Clock:
 
 
 def arguments(command, **options):
-    values = dict(command=command, provider="claude", poll_seconds=60, max_minutes=110, reset=None)
+    values = dict(command=command, provider="claude", poll_seconds=None, max_minutes=110, reset=None)
     return SimpleNamespace(**(values | options))
 
 
@@ -113,6 +113,29 @@ class WaitTest(unittest.IsolatedAsyncioTestCase):
 
 
 class WatchTest(unittest.IsolatedAsyncioTestCase):
+    async def test_checks_more_often_as_usage_rises(self):
+        clock = Clock()
+        reset = NOW + 4 * 60 * 60
+        reads = [Usage(Window(percent, reset), None) for percent in (69.9, 70, 84.9, 85, 95)]
+        self.assertEqual(await clock.run(watch(Watcher(Source(*reads)), NOW + 6600)), {"5-hour": reset})
+        self.assertEqual(clock.sleeps, [600, 300, 300, 120])
+
+    async def test_weekly_usage_sets_the_interval_only_near_its_reset(self):
+        clock = Clock()
+        reset = NOW + 6 * 60 * 60 + 599
+        reads = [Usage(Window(10, NOW + 3600), Window(percent, reset)) for percent in (90, 90, 97)]
+        self.assertEqual(await clock.run(watch(Watcher(Source(*reads)), NOW + 6600)), {"weekly": reset})
+        self.assertEqual(clock.sleeps, [600, 120])
+
+    async def test_failed_reads_back_off_from_the_current_interval(self):
+        clock = Clock()
+        reset = NOW + 3 * 60 * 60
+        down = UsageUnavailable("down")
+        watcher = Watcher(Source(down, down, Usage(Window(50, reset), None), down, down,
+                                 Usage(Window(95, reset), None)))
+        self.assertEqual(await clock.run(watch(watcher, NOW + 6600)), {"5-hour": reset})
+        self.assertEqual(clock.sleeps, [120, 240, 600, 600, 900])
+
     async def test_pauses_at_the_threshold(self):
         clock = Clock()
         reset = NOW + 3600

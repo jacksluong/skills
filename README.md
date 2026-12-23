@@ -18,7 +18,7 @@ Adapted skills from [mattpocock/skills](https://github.com/mattpocock/skills):
 
 - `grill-me`: relentless interview to sharpen a plan or design.
 - `handoff`: compact the current conversation into a handoff document for another agent.
-- `teach`: guided, stateful teaching workspace for learning a topic over multiple sessions, saved to `.learning/<topic>/` in the current repo.
+- `teach`: write a complete course on a topic up front, then answer questions about it at any point, saved to `.learning/<topic>/` in the current repo.
 
 Adapted skills from [petergyang/no-ai-slop](https://github.com/petergyang/no-ai-slop):
 
