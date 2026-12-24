@@ -1,8 +1,10 @@
-# GLOSSARY.md Format
+# Glossary Format
 
-`GLOSSARY.md` is the canonical language for this teaching workspace. All explainers, exercises, and learning records should adhere to its terminology. Write it along with the course, so every lesson uses the same terms from the start.
+The glossary, `.learning/<topic>/lessons/reference-glossary.html`, is the canonical language for this teaching workspace. All explainers, exercises, and learning records should adhere to its terminology. Write it along with the course, so every lesson uses the same terms from the start.
 
 ## Structure
+
+The glossary is an HTML page like the other reference documents. This outline shows its content:
 
 ```md
 # {Topic} Glossary

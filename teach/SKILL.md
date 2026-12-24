@@ -1,6 +1,6 @@
 ---
 name: teach
-description: Teach the user a new skill or concept by writing a complete course up front, then answering their questions about it, within a `.learning/<topic>/` workspace in the current repo. Use only when the user asks you to teach them a topic or give them lessons, or picks up an existing `.learning/` workspace. Not for one-off questions or explanations.
+description: Teach the user a new skill or concept by writing a complete course up front, then answering their questions about it, within a `.learning/<topic>/` workspace in the current repo. Use only when the user asks you to teach them a topic or give them lessons, picks up an existing `.learning/` workspace, or asks about a lesson or course in one. Not for one-off questions or explanations on other topics.
 argument-hint: "What would you like to learn about?"
 ---
 
@@ -22,12 +22,12 @@ Each topic gets its own workspace: `.learning/<topic>/`, where `<topic>` is a sh
 All paths below are relative to the topic workspace, `.learning/<topic>/`. The state of their learning is captured in this directory in several files:
 
 - `MISSION.md`: A document capturing the _reason_ the user is interested in the topic. This should be used to ground all teaching. Use the format in [MISSION-FORMAT.md](./MISSION-FORMAT.md).
-- `./reference/*.html`: A directory of reference materials. These are the compressed learnings from the lessons - cheat sheets, reference algorithms, syntax, yoga poses, glossaries. They are the raw units of learning. They should be beautiful documents which print out well, and are designed for quick reference.
+- `./lessons/reference-*.html`: Reference materials, titled `reference-<dash-case-name>.html`. These are the compressed learnings from the lessons - cheat sheets, reference algorithms, syntax, yoga poses, glossaries. They are the raw units of learning. They should be beautiful documents which print out well, and are designed for quick reference.
 - `RESOURCES.md`: A list of resources which can be explored to ground your teaching in contextual knowledge, or to acquire knowledge and wisdom. Use the format in [RESOURCES-FORMAT.md](./RESOURCES-FORMAT.md).
 - `./learning-records/*.md`: A directory of learning records, which capture what the user has learned. These are loosely equivalent to architectural decision records in software development - they capture non-obvious lessons and key insights that may need to be revised later, or drive future sessions. These should be used to calculate the zone of proximal development. They are titled `0001-<dash-case-name>.md`, where the number increments each time. Use the format in [LEARNING-RECORD-FORMAT.md](./LEARNING-RECORD-FORMAT.md).
 - `./lessons/*.html`: A directory of lessons. A **lesson** is a single, self-contained HTML output that teaches one tightly-scoped thing tied to the mission. This is the primary unit of teaching in this workspace. All the lessons together are the **course**.
 - `./lessons/index.html`: The contents page of the course, and where the user starts. It lists every lesson in order, with one line on what it teaches and roughly how long it takes, and links to the reference documents.
-- `./assets/*`: Reusable **components** shared across lessons. See [Assets](#assets).
+- `./assets/*`: The originals of reusable **components** shared across lessons. See [Assets](#assets).
 - `NOTES.md`: A scratchpad for you to jot down user preferences, the course outline, or working notes.
 
 ## Workflow
@@ -36,12 +36,18 @@ For a new topic:
 
 1. **Ask everything at once.** In one round of questions, find out why the user wants to learn this, what they already know, and any limits on scope or time. Skip whatever their request or the workspace already answers. This is the only point where you wait for the user. Write `MISSION.md`, and add a learning record for the prior knowledge they described.
 2. **Gather resources** for the whole course and fill in `RESOURCES.md`.
-3. **Outline the course.** List the lessons in order, from what the user already knows to everything under "Success looks like" in `MISSION.md`. Save the outline in `NOTES.md` so another session can continue if this one stops early. Do not wait for the user to approve it.
-4. **Write the whole course**: the shared assets, every lesson, the reference documents, and the contents page. Do not stop between lessons to ask for feedback or permission to continue.
-5. **Check the course** by going through it in order, as the user would. Each lesson should rely only on what earlier lessons taught, use the same terms, and have working links and quizzes.
+3. **Outline the course.** List the lessons in order, from what the user already knows to everything under "Success looks like" in `MISSION.md`. Save the outline in `NOTES.md` and mark each lesson there once it is written, so another session can continue if this one stops early. Do not wait for the user to approve it.
+4. **Write the whole course.** Do not stop between lessons to ask for feedback or permission to continue.
+   - Start with the shared assets and a contents page that lists every lesson in the outline.
+   - Write the lessons in order, along with the reference documents they need.
+   - After each lesson, link to it from the contents page, build the pages as described in [Assets](#assets), and mark the lesson as written in the outline. The build reports the link to the next lesson as missing until you write that lesson.
+   - After the first lesson, tell the user where the contents page is, so they can start while you write the rest.
+5. **Check the course** by going through it in order, as the user would. Each lesson should rely only on what earlier lessons taught, use the same terms, and have working quizzes. The last build should report no problems.
 6. **Hand it over.** Open the contents page for the user by running a CLI command, if possible. Tell them in a few lines what the course covers and that they can ask questions at any point.
 
-When the user returns to an existing workspace, read `MISSION.md`, `NOTES.md`, and the learning records first. Then answer their question, finish an incomplete outline, or extend the course. When extending it, write all the new lessons in one go and add them to the contents page.
+When the user returns to an existing workspace, read `MISSION.md`, `NOTES.md`, and the learning records first. If the workspace already has its own layout or build script, keep using it. Then answer their question or extend the course. If the outline has lessons that are not written yet, tell the user and write them.
+
+To extend the course, follow steps 2 to 6 for the new lessons and write them all in one go. Link the previous last lesson to the first new one, and add questions about the new lessons to the final review.
 
 ## Questions
 
@@ -78,7 +84,7 @@ Fluency can give the user an illusory sense of mastery, but storage strength is 
 - Spacing (bringing back ideas from earlier lessons in later ones)
 - Interleaving (mixing up different but related topics in practice - for skills practice only)
 
-End the course with a review that mixes questions from all the lessons.
+End the course with a final review, `./lessons/review.html`, that mixes questions from all the lessons.
 
 ## Lessons
 
@@ -96,21 +102,40 @@ Each lesson should link via HTML anchors to the previous and next lessons, the c
 
 Each lesson should recommend a primary source for the user to read or watch. This should be the most high-quality, high-trust resource you found on the topic.
 
-Each lesson should contain a reminder that the user can ask the agent questions, now or after finishing the course. The agent is their teacher, and can assist with anything that's unclear.
+Each lesson should contain a reminder that the user can ask the agent questions, now or after finishing the course. Include the path of the workspace, and tell the user to mention it when they ask in a new session. The agent is their teacher, and can assist with anything that's unclear.
 
 ## Assets
 
 Lessons are built from reusable **components**, stored in `./assets/`: stylesheets, quiz widgets, simulators, diagram helpers, and anything else a second lesson could reuse.
 
-Reuse is the default, not the exception. Before writing the lessons, read `./assets/`, then use the outline to decide which components the course shares and build those first. When a lesson needs something new and reusable, write it as a component in `./assets/` and link to it; never inline code a future lesson would duplicate.
+Reuse is the default, not the exception. Before writing the lessons, read `./assets/`, then use the outline to decide which components the course shares and build those first. When a lesson needs something new and reusable, write it as a component in `./assets/`; never write code directly in a lesson that a future lesson would duplicate.
 
-A shared stylesheet is the first component every workspace earns: every lesson links it, so the lessons look like one consistent course rather than a pile of one-offs.
+A shared stylesheet is the first component every workspace earns: every lesson uses it, so the lessons look like one consistent course rather than a pile of one-offs.
+
+The user opens lessons from disk, and Safari blocks any file or link outside the page's own folder. So every page carries its own copy of the styles and scripts it uses, and links only to files inside `./lessons/`:
+
+1. In each page, load components with exactly these tags. Put the script tags at the end of the body.
+
+   ```html
+   <link rel="stylesheet" href="../assets/lesson.css">
+   <script src="../assets/quiz.js"></script>
+   ```
+
+2. Run [build.py](./scripts/build.py) with the absolute path to this skill's `scripts/build.py`. It replaces the tags with copies of the files, and reports links that are broken or lead outside `./lessons/`.
+
+   ```bash
+   python3 /path/to/teach/scripts/build.py .learning/<topic>
+   ```
+
+3. Run it again after every change to a component or page. To change a component, edit the original in `./assets/`, since the build overwrites the copies.
+
+Draw diagrams as inline SVG where possible. Save other images in `./lessons/images/` and fonts in `./lessons/fonts/`. In stylesheets, write their paths relative to `./lessons/`, such as `url("images/paper.png")`.
 
 ## The Mission
 
 Every lesson should be tied into the mission - the reason that the user is interested in learning about the topic.
 
-If the user is unclear about the mission, or the `MISSION.md` is not populated, your first job should be to question the user on why they want to learn this. The whole course depends on this answer, so settle it before writing any lesson.
+If the user is unclear about the mission, or the `MISSION.md` is not populated, your first job should be to question the user on why they want to learn this. The whole course depends on this answer, so ask before writing any lesson.
 
 Failing to understand the mission will mean knowledge acquisition is not grounded in real-world goals. Lessons will feel too abstract. You will have no way of judging what the course should include.
 
@@ -173,7 +198,7 @@ Some learning topics lend themselves to reference:
 - Exercises and routines for fitness
 - Glossaries for any topic with its own nomenclature
 
-Glossaries, in particular, are an essential reference. Once one is created, it should be adhered to in every lesson.
+Glossaries, in particular, are an essential reference. Save the glossary as `./lessons/reference-glossary.html`, and follow [GLOSSARY-FORMAT.md](./GLOSSARY-FORMAT.md). Once one is created, it should be adhered to in every lesson.
 
 ## `NOTES.md`
 
